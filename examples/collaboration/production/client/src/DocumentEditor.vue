@@ -8,6 +8,11 @@ import { SuperDoc } from 'superdoc';
 import defaultDocument from '/default.docx?url';
 import UploadFile from './UploadFile.vue';
 
+import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
+import * as pdfjsViewer from 'pdfjs-dist/web/pdf_viewer.mjs';
+
+const pathToWorker = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+
 // Define DOCX mime type locally to avoid missing dependency
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -17,10 +22,33 @@ const connectedUsers = ref([]);
 const hoveredUser = ref(null);
 const currentUser = ref(null);
 const showToolbar = ref(true);
+const viewMode = ref('docx'); // 'docx' or 'pdf'
+const currentDocument = ref(null); // Stores the current document blob/file
+const defaultDocxBlob = ref(null); // Stores the default.docx blob
+const isConverting = ref(false);
 
 const handleImport = async (file) => {
+  const isPdf = file.type === 'application/pdf' || file.name?.endsWith('.pdf');
+
+  if (isPdf) {
+    // PDF — переключаем режим и рендерим напрямую, без replaceFile
+    currentDocument.value = file;
+    viewMode.value = 'pdf';
+
+    if (superdoc.value) {
+      superdoc.value.destroy();
+      superdoc.value = null;
+      document.querySelector('#superdoc').innerHTML = '';
+    }
+
+    await init(file);
+    return;
+  }
+
+  // DOCX — стандартный путь
   if (!superdoc.value?.activeEditor) return;
   try {
+    currentDocument.value = file;
     await superdoc.value.activeEditor.replaceFile(file);
     console.log('Document imported successfully');
   } catch (error) {
@@ -28,10 +56,45 @@ const handleImport = async (file) => {
   }
 };
 
+const toggleViewMode = async () => {
+  const newMode = viewMode.value === 'docx' ? 'pdf' : 'docx';
+  viewMode.value = newMode;
+
+  // Уничтожаем старый инстанс и чистим контейнер
+  if (superdoc.value) {
+    superdoc.value.destroy();
+    superdoc.value = null;
+    document.querySelector('#superdoc').innerHTML = '';
+  }
+
+  if (newMode === 'pdf') {
+    // Получаем docx blob для конвертации
+    const docxBlob = currentDocument.value || defaultDocxBlob.value;
+    
+    try {
+      isConverting.value = true;
+      const formData = new FormData();
+      formData.append('file', docxBlob, 'document.docx');
+      const response = await fetch('/api/convert', { method: 'POST', body: formData });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const arrayBuffer = await response.arrayBuffer();
+      const pdfBlob = new Blob([arrayBuffer], { type: 'application/pdf' });
+      await init(pdfBlob);
+    } catch (e) {
+      console.error('Conversion failed:', e);
+      viewMode.value = 'docx'; // откат при ошибке
+    } finally {
+      isConverting.value = false;
+    }
+  } else {
+    await init(currentDocument.value || null);
+  }
+};
+
 const exportDocx = async () => {
   const editor = superdoc.value?.activeEditor;
   if (!editor) return;
-  
+
   const result = await editor.exportDocx();
   const blob = new Blob([result], { type: DOCX });
   const url = URL.createObjectURL(blob);
@@ -121,12 +184,11 @@ const onAwarenessUpdate = (users) => {
   if ((!users.added || users.added.length === 0) && (!users.removed || users.removed.length === 0)) {
     if (users.states) {
       connectedUsers.value = users.states.filter(user => user && user.name);
-      console.log("Initial user load:", connectedUsers.value);
     }
   }
 };
 
-const init = async () => {
+const init = async (docToLoad = null) => {
   const documentId = route.params.documentId;
   const wsUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3050';
   const user = await generateUserInfo();
@@ -136,13 +198,41 @@ const init = async () => {
   const hideToolbar = route.query['hide-toolbar'] === 'true';
   showToolbar.value = !hideToolbar;
 
+  let fileBlob = null;
+
+  // Determine which document to load
+  if (docToLoad) {
+    fileBlob = docToLoad;
+  } else if (currentDocument.value) {
+    fileBlob = currentDocument.value;
+  } else {
+    // Load default.docx for viewing
+    try {
+      const response = await fetch(defaultDocument);
+      const blob = await response.blob();
+      fileBlob = blob;
+      defaultDocxBlob.value = blob;
+    } catch (e) {
+      console.error('Failed to load default document:', e);
+      return;
+    }
+  }
+
+  // Store the default docx blob if not already stored
+  if (!defaultDocxBlob.value) {
+    try {
+      const response = await fetch(defaultDocument);
+      const blob = await response.blob();
+      defaultDocxBlob.value = blob;
+    } catch (e) {
+      console.error('Failed to cache default document:', e);
+    }
+  }
+
   const config = {
     selector: '#superdoc',
-    document: {
-      id: documentId,
-      type: 'docx',
-      isNewFile: false,
-    },
+    document: fileBlob,
+    documentMode: viewMode.value === 'pdf' ? 'viewing' : 'editing',
     pagination: true,
     rulers: true,
     colors: ['#a11134', '#2a7e34', '#b29d11', '#2f4597', '#ab5b22'],
@@ -152,6 +242,19 @@ const init = async () => {
         url: `${wsUrl}/doc`,
         token: 'token',
       },
+      ...(viewMode.value === 'pdf' && {
+      pdf: {
+        pdfLib: pdfjsLib,
+        pdfViewer: pdfjsViewer,
+        setWorker: true,
+        workerSrc: pathToWorker,
+        textLayer: true,
+        outputScale: 2,
+      },
+    }),
+    },
+    onPdfDocumentReady: () => {
+      console.log('PDF ready');
     },
     handleImageUpload,
     onAwarenessUpdate,
@@ -167,18 +270,15 @@ const init = async () => {
       }
     },
     onEditorCreate: async (event) => {
-      // load default doc if current doc is blank
       const { editor } = event;
 
       if (!editor?.state) return;
       const textContent = editor.state.doc.textContent;
 
-      // Check if document is empty (no content or only whitespace)
       const isEmpty = !textContent || textContent.trim().length === 0;
       if (!isEmpty) return;
 
       try {
-        // Fetch and load default.docx
         const response = await fetch(defaultDocument);
         const blob = await response.blob();
         const file = new File([blob], 'default.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
@@ -194,10 +294,14 @@ const init = async () => {
     }
   };
 
-  // Conditionally add toolbar if not hidden
   if (!hideToolbar) {
     config.toolbar = '#superdoc-toolbar';
     config.rulerContainer = '#superdoc-ruler';
+  }
+
+  // Destroy existing instance before creating new one
+  if (superdoc.value) {
+    superdoc.value.destroy();
   }
 
   superdoc.value = new SuperDoc(config);
@@ -221,6 +325,9 @@ onBeforeUnmount(() => {
       <div class="document-controls">
          <UploadFile :update-file="handleImport" />
          <button class="control-btn" @click="exportDocx">Export DOCX</button>
+         <!-- <button class="control-btn" @click="toggleViewMode" :disabled="isConverting">
+           {{ isConverting ? 'Конвертация...' : viewMode === 'docx' ? 'View as PDF' : 'View as DOCX' }}
+         </button> -->
       </div>
       <div class="user-avatars">
         <div

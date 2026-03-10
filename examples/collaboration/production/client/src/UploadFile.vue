@@ -22,7 +22,7 @@ const handleFileChange = () => {
     <input 
         type="file" 
         ref="fileInput" 
-        accept=".docx" 
+        accept=".docx,.pdf" 
         class="hidden"
         @change="handleFileChange"
       >
